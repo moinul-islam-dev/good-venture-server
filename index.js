@@ -19,8 +19,8 @@ async function connectToMongoDB() {
     if (!eventCollection) {
       await client.connect();
       console.log("You successfully connected to MongoDB!");
-      const db = client.db("good-venture");
-      eventCollection = db.collection("events");
+      const db = await client.db("good-venture");
+      eventCollection = await db.collection("events");
     }
     return eventCollection;
   } catch (err) {
@@ -77,6 +77,20 @@ app.post("/events", verifyToken, async (req, res) => {
     const data = req.body;
     const result = await eventCollection.insertOne(data);
     res.send(result);
+});
+
+app.get("/events", verifyToken, async (req, res) => {
+  try {
+    const events = await eventCollection
+      .find()
+      .sort({ createdAt: -1 })
+      .toArray();
+    res.send(events);
+  } catch (err) {
+    res
+      .status(500)
+      .send({ message: "Failed to fetch events", error: err.message });
+  }
 });
 
 app.listen(port, () => {
