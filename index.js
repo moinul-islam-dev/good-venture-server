@@ -144,6 +144,193 @@ app.get("/events/:id", async (req, res) => {
 
 
 
-app.listen(port, () => {
-    console.log(`Example app listening on port ${port}`);
+// ১. লগইন করা ইউজারের নিজের তৈরি করা ইভেন্টগুলো দেখার জন্য
+app.get("/my-events/:email", verifyToken, async (req, res) => {
+    try {
+        const events = await eventCollection
+            .find({ organizerEmail: req.params.email })
+            .sort({ createdAt: -1 })
+            .toArray();
+        res.send(events);
+    } catch (err) {
+        res
+            .status(500)
+            .send({ message: "Failed to fetch your events", error: err.message });
+    }
 });
+
+// ২. ইভেন্ট আপডেট করার জন্য
+app.put("/events/:id", verifyToken, async (req, res) => {
+    try {
+        const eventId = req.params.id;
+        const {
+            title,
+            eventType,
+            eventDate,
+            location,
+            thumbnailUrl,
+            description,
+            organizerEmail,
+        } = req.body;
+
+        if (!ObjectId.isValid(eventId)) {
+            return res.status(400).send({ message: "Invalid event ID" });
+        }
+
+        const existingEvent = await eventCollection.findOne({
+            _id: new ObjectId(eventId),
+        });
+
+        if (!existingEvent) {
+            return res.status(404).send({ message: "Event not found" });
+        }
+
+        // শুধু ইভেন্টের আসল অর্গানাইজারই আপডেট করতে পারবে
+        if (organizerEmail && existingEvent.organizerEmail !== organizerEmail) {
+            return res
+                .status(403)
+                .send({ message: "You are not authorized to update this event" });
+        }
+
+        // ভবিষ্যতের তারিখ চেক (যদি eventDate পাঠানো হয়)
+        if (eventDate) {
+            const today = new Date().toISOString().split("T")[0];
+            if (eventDate <= today) {
+                return res.status(400).send({
+                    message: "Event date must be in the future (tomorrow or later).",
+                });
+            }
+        }
+
+        // শুধু অনুমোদিত ফিল্ডগুলোই আপডেট হবে (_id বা organizerEmail পরিবর্তন হবে না)
+        const updatedFields = {
+            ...(title && { title }),
+            ...(eventType && { eventType }),
+            ...(eventDate && { eventDate }),
+            ...(location && { location }),
+            ...(thumbnailUrl && { thumbnailUrl }),
+            ...(description && { description }),
+            updatedAt: new Date(),
+        };
+
+        const result = await eventCollection.updateOne(
+            { _id: new ObjectId(eventId) },
+            { $set: updatedFields },
+        );
+
+        res.send(result);
+    } catch (err) {
+        res
+            .status(500)
+            .send({ message: "Failed to update event", error: err.message });
+    }
+});
+
+// ৩. ইভেন্ট ডিলিট করার জন্য
+app.delete("/events/:id", verifyToken, async (req, res) => {
+    try {
+        const eventId = req.params.id;
+        const { email } = req.query;
+
+        if (!ObjectId.isValid(eventId)) {
+            return res.status(400).send({ message: "Invalid event ID" });
+        }
+
+        const existingEvent = await eventCollection.findOne({
+            _id: new ObjectId(eventId),
+        });
+
+        if (!existingEvent) {
+            return res.status(404).send({ message: "Event not found" });
+        }
+
+        if (email && existingEvent.organizerEmail !== email) {
+            return res
+                .status(403)
+                .send({ message: "You are not authorized to delete this event" });
+        }
+
+        const result = await eventCollection.deleteOne({
+            _id: new ObjectId(eventId),
+        });
+
+        res.send(result);
+    } catch (err) {
+        res
+            .status(500)
+            .send({ message: "Failed to delete event", error: err.message });
+    }
+});
+
+// ৪. কোনো ইভেন্টে জয়েন করার জন্য
+app.post("/events/:id/join", verifyToken, async (req, res) => {
+    try {
+        const { email } = req.body;
+        const eventId = req.params.id;
+
+        if (!email) {
+            return res.status(400).send({ message: "Email is required" });
+        }
+
+        if (!ObjectId.isValid(eventId)) {
+            return res.status(400).send({ message: "Invalid event ID" });
+        }
+
+        const event = await eventCollection.findOne({
+            _id: new ObjectId(eventId),
+        });
+
+        if (!event) {
+            return res.status(404).send({ message: "Event not found" });
+        }
+
+        if (event.organizerEmail === email) {
+            return res
+                .status(400)
+                .send({ message: "You are the organizer of this event" });
+        }
+
+        if (event.members && event.members.includes(email)) {
+            return res
+                .status(400)
+                .send({ message: "You have already joined this event" });
+        }
+
+        const result = await eventCollection.updateOne(
+            { _id: new ObjectId(eventId) },
+            { $addToSet: { members: email } },
+        );
+
+        res.send({ success: true, message: "Joined event successfully", result });
+    } catch (err) {
+        res
+            .status(500)
+            .send({ message: "Failed to join event", error: err.message });
+    }
+});
+
+// ৫. ইউজার যেসব ইভেন্টে জয়েন করেছে সেগুলো দেখার জন্য
+app.get("/joined-events/:email", verifyToken, async (req, res) => {
+    try {
+        const events = await eventCollection
+            .find({ members: req.params.email })
+            .sort({ eventDate: 1 })
+            .toArray();
+        res.send(events);
+    } catch (err) {
+        res
+            .status(500)
+            .send({ message: "Failed to fetch joined events", error: err.message });
+    }
+});
+
+// ---------------- Vercel এর জন্য এক্সপোর্ট ----------------
+// লোকাল মেশিনে চালানোর জন্য app.listen, তবে Vercel-এ এটি স্কিপ হবে
+if (process.env.NODE_ENV !== "production") {
+    app.listen(port, () => {
+        console.log(`amar server chole ${port}`);
+    });
+}
+
+// Vercel-কে সার্ভার রিকোয়েস্ট হ্যান্ডেল করার জন্য app এক্সপোর্ট করা আবশ্যক
+export default app;
