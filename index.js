@@ -130,10 +130,20 @@ app.get("/events", async (req, res) => {
 
 app.get("/events/:id", async (req, res) => {
     try {
+        const { id } = req.params;
+
+        if (!ObjectId.isValid(id)) {
+            return res.status(400).send({ message: "Invalid event ID" });
+        }
+
         const event = await eventCollection.findOne({
-            _id: new ObjectId(req.params.id),
+            _id: new ObjectId(id),
         });
-        if (!event) return res.status(404).send({ message: "Event not found" });
+
+        if (!event) {
+            return res.status(404).send({ message: "Event not found" });
+        }
+
         res.send(event);
     } catch (err) {
         res
