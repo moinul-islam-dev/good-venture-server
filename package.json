@@ -1,15 +1,28 @@
 {
-  "name": "server",
+  "name": "good-venture-server",
   "version": "1.0.0",
-  "description": "",
+  "description": "Express and MongoDB REST API for the Good Venture social event management platform.",
   "main": "index.js",
+  "type": "module",
   "scripts": {
-    "test": "echo \"Error: no test specified\" && exit 1"
+    "start": "node index.js",
+    "dev": "node --watch index.js",
+    "cleanup": "node scripts/cleanup-events.mjs",
+    "test": "node --check index.js",
+    "test:auth": "node scripts/smoke-auth.mjs"
   },
-  "keywords": [],
+  "keywords": [
+    "express",
+    "mongodb",
+    "events",
+    "jwt",
+    "better-auth"
+  ],
   "author": "",
   "license": "ISC",
-  "type": "module",
+  "engines": {
+    "node": ">=18"
+  },
   "dependencies": {
     "cors": "^2.8.6",
     "dotenv": "^18.0.10",

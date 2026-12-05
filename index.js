@@ -5,342 +5,523 @@ import cors from "cors";
 import { createRemoteJWKSet, jwtVerify } from "jose";
 
 const app = express();
-app.use(cors());
-app.use(express.json());
-
 const port = process.env.PORT || 8000;
 
-const client = new MongoClient(process.env.MONGODB_URI);
+const MONGODB_URI = process.env.MONGODB_URI;
+const CLIENT_URL = process.env.CLIENT_URL;
+
+if (!MONGODB_URI) {
+    throw new Error("MONGODB_URI is not set. Add it to server/.env.");
+}
+
+if (!CLIENT_URL) {
+    throw new Error("CLIENT_URL is not set. Add it to server/.env.");
+}
+
+app.use(cors());
+app.use(express.json({ limit: "1mb" }));
+
+const client = new MongoClient(MONGODB_URI);
 let eventCollection;
 
-// ডাটাবেস কানেকশন ফাংশন
-async function connectToMongoDB() {
+const EVENT_TYPES = new Set([
+    "Cleanup Drive",
+    "Tree Plantation",
+    "Donation",
+    "Food Distribution",
+    "Winter Relief",
+]);
+
+const todayString = () => new Date().toISOString().slice(0, 10);
+
+function cleanString(value) {
+    return typeof value === "string" ? value.trim() : "";
+}
+
+function normalizeEmail(value) {
+    return cleanString(value).toLowerCase();
+}
+
+function isValidDateString(value) {
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) {
+        return false;
+    }
+
+    const date = new Date(`${value}T00:00:00.000Z`);
+
+    return (
+        !Number.isNaN(date.getTime()) &&
+        date.toISOString().slice(0, 10) === value
+    );
+}
+
+function isFutureDate(value) {
+    return isValidDateString(value) && value > todayString();
+}
+
+function isValidHttpUrl(value) {
     try {
-        if (!eventCollection) {
-            await client.connect();
-            console.log("You successfully connected to MongoDB!");
-            const db = await client.db("good-venture");
-            eventCollection = await db.collection("events");
-        }
-        return eventCollection;
-    } catch (err) {
-        console.error("MongoDB Connection Error:", err);
-        throw err;
+        const url = new URL(value);
+        return url.protocol === "http:" || url.protocol === "https:";
+    } catch {
+        return false;
     }
 }
 
-// একটি মিডলওয়্যার যা প্রতিটি রিকোয়েস্টের আগে ডাটাবেস কানেক্টেড কিনা নিশ্চিত করে
+async function connectToMongoDB() {
+    if (!eventCollection) {
+        await client.connect();
+        console.log("You successfully connected to MongoDB!");
+
+        const db = client.db("good-venture");
+        eventCollection = db.collection("events");
+
+        try {
+            await Promise.all([
+                eventCollection.createIndex({ eventDate: 1 }),
+                eventCollection.createIndex({ organizerEmail: 1 }),
+                eventCollection.createIndex({ members: 1 }),
+            ]);
+        } catch (error) {
+            console.warn("Could not create indexes:", error.message);
+        }
+    }
+
+    return eventCollection;
+}
+
+// Make sure MongoDB is connected before handling any request.
 app.use(async (req, res, next) => {
     try {
         await connectToMongoDB();
         next();
     } catch (error) {
-        res.status(500).json({ error: "Database connection failed" });
+        console.error("MongoDB connection error:", error);
+        res.status(500).json({ message: "Database connection failed" });
     }
 });
 
+// Create the JWKS once, not on every request.
+const JWKS = createRemoteJWKSet(
+    new URL(`${CLIENT_URL.replace(/\/+$/, "")}/api/auth/jwks`),
+);
 
-//jwt middleware
 const verifyToken = async (req, res, next) => {
     const authHeader = req.headers.authorization;
-
-    if (!authHeader) {
-        return res.status(401).send({ msg: "Unauthorized!" });
-    }
-
-    const token = authHeader.split(" ")[1];
+    const token = authHeader?.startsWith("Bearer ")
+        ? authHeader.slice("Bearer ".length).trim()
+        : "";
 
     if (!token) {
-        return res.status(401).send({ msg: "Unauthorized!" });
+        return res.status(401).json({ message: "Unauthorized" });
     }
-
-    const JWKS = createRemoteJWKSet(
-        new URL(`${process.env.CLIENT_URL}/api/auth/jwks`),
-    );
 
     try {
         const { payload } = await jwtVerify(token, JWKS);
+        const email = normalizeEmail(payload.email);
 
+        if (!email) {
+            return res.status(401).json({ message: "Unauthorized" });
+        }
+
+        // The verified JWT is the only source of user identity.
+        req.user = { ...payload, email };
         next();
-    } catch (error) {
-        return res.status(500).send({ msg: "Server Error!" });
+    } catch {
+        // Expired, invalid, or forged token.
+        return res.status(401).json({ message: "Invalid or expired token" });
     }
 };
 
-
-
 app.get("/", (req, res) => {
-    res.send("Hello World from PH..");
+    res.send("Good Venture event API is running.");
 });
 
+// ---------------------------------------------------------------
+// Create an event (private)
+// ---------------------------------------------------------------
 app.post("/events", verifyToken, async (req, res) => {
-    const { title, eventType, eventDate, location, thumbnailUrl, description, organizerEmail } = req.body;
-
-    // ১. কোনো ফিল্ড খালি আছে কি না চেক
-    if (!title || !eventType || !eventDate || !location || !thumbnailUrl || !description || !organizerEmail) {
-        return res.status(400).json({ message: "All fields are required." });
-    }
-
-    // ২. আজকের বা অতীতের তারিখ আটকানো (শুধু আগামীকাল বা পরের তারিখ এলাউ করবে)
-    const today = new Date().toISOString().split("T")[0];
-    if (eventDate <= today) {
-        return res.status(400).json({ message: "Event date must be in the future (tomorrow or later)." });
-    }
-
-    // সব ঠিক থাকলে ডাটাবেসে সেভ হবে
-    const result = await eventCollection.insertOne({
-        title,
-        eventType,
-        eventDate,
-        location,
-        thumbnailUrl,
-        description,
-        organizerEmail,
-        createdAt: new Date(),
-    });
-
-    res.status(201).json(result);
-});
-
-app.get("/events", async (req, res) => {
     try {
-        const limit = parseInt(req.query.limit) || 0;
-        const isUpcoming = req.query.upcoming === "true";
+        const body = req.body || {};
+        const title = cleanString(body.title);
+        const eventType = cleanString(body.eventType);
+        const eventDate = cleanString(body.eventDate);
+        const location = cleanString(body.location);
+        const thumbnailUrl = cleanString(body.thumbnailUrl);
+        const description = cleanString(body.description);
 
-        const today = new Date().toISOString().split("T")[0];
-        const query = isUpcoming ? { eventDate: { $gte: today } } : {};
-
-        // আসন্ন ইভেন্ট হলে সামনের তারিখ আগে দেখাবে (ascending), নাহলে নতুন তৈরি করাগুলো আগে
-        const sortOption = isUpcoming ? { eventDate: 1 } : { createdAt: -1 };
-
-        let cursor = eventCollection.find(query).sort(sortOption);
-
-        if (limit > 0) {
-            cursor = cursor.limit(limit);
+        if (
+            !title ||
+            !eventType ||
+            !eventDate ||
+            !location ||
+            !thumbnailUrl ||
+            !description
+        ) {
+            return res.status(400).json({ message: "All fields are required." });
         }
 
-        const events = await cursor.toArray();
-        res.send(events);
-    } catch (err) {
-        res
-            .status(500)
-            .send({ message: "Failed to fetch events", error: err.message });
-    }
-});
-
-app.get("/events/:id", async (req, res) => {
-    try {
-        const { id } = req.params;
-
-        if (!ObjectId.isValid(id)) {
-            return res.status(400).send({ message: "Invalid event ID" });
+        if (!EVENT_TYPES.has(eventType)) {
+            return res.status(400).json({
+                message: `Event type must be one of: ${[...EVENT_TYPES].join(", ")}.`,
+            });
         }
 
-        const event = await eventCollection.findOne({
-            _id: new ObjectId(id),
-        });
-
-        if (!event) {
-            return res.status(404).send({ message: "Event not found" });
+        if (!isFutureDate(eventDate)) {
+            return res.status(400).json({
+                message:
+                    "Event date must be a valid future date (tomorrow or later).",
+            });
         }
 
-        res.send(event);
-    } catch (err) {
-        res
-            .status(500)
-            .send({ message: "Failed to fetch event", error: err.message });
-    }
-});
+        if (!isValidHttpUrl(thumbnailUrl)) {
+            return res.status(400).json({
+                message: "Thumbnail URL must be a valid http(s) URL.",
+            });
+        }
 
-
-
-// ১. লগইন করা ইউজারের নিজের তৈরি করা ইভেন্টগুলো দেখার জন্য
-app.get("/my-events/:email", verifyToken, async (req, res) => {
-    try {
-        const events = await eventCollection
-            .find({ organizerEmail: req.params.email })
-            .sort({ createdAt: -1 })
-            .toArray();
-        res.send(events);
-    } catch (err) {
-        res
-            .status(500)
-            .send({ message: "Failed to fetch your events", error: err.message });
-    }
-});
-
-// ২. ইভেন্ট আপডেট করার জন্য
-app.put("/events/:id", verifyToken, async (req, res) => {
-    try {
-        const eventId = req.params.id;
-        const {
+        const result = await eventCollection.insertOne({
             title,
             eventType,
             eventDate,
             location,
             thumbnailUrl,
             description,
-            organizerEmail,
-        } = req.body;
-
-        if (!ObjectId.isValid(eventId)) {
-            return res.status(400).send({ message: "Invalid event ID" });
-        }
-
-        const existingEvent = await eventCollection.findOne({
-            _id: new ObjectId(eventId),
+            // Never trust organizerEmail from the request body.
+            organizerEmail: req.user.email,
+            members: [],
+            createdAt: new Date(),
         });
 
-        if (!existingEvent) {
-            return res.status(404).send({ message: "Event not found" });
-        }
-
-        // শুধু ইভেন্টের আসল অর্গানাইজারই আপডেট করতে পারবে
-        if (organizerEmail && existingEvent.organizerEmail !== organizerEmail) {
-            return res
-                .status(403)
-                .send({ message: "You are not authorized to update this event" });
-        }
-
-        // ভবিষ্যতের তারিখ চেক (যদি eventDate পাঠানো হয়)
-        if (eventDate) {
-            const today = new Date().toISOString().split("T")[0];
-            if (eventDate <= today) {
-                return res.status(400).send({
-                    message: "Event date must be in the future (tomorrow or later).",
-                });
-            }
-        }
-
-        // শুধু অনুমোদিত ফিল্ডগুলোই আপডেট হবে (_id বা organizerEmail পরিবর্তন হবে না)
-        const updatedFields = {
-            ...(title && { title }),
-            ...(eventType && { eventType }),
-            ...(eventDate && { eventDate }),
-            ...(location && { location }),
-            ...(thumbnailUrl && { thumbnailUrl }),
-            ...(description && { description }),
-            updatedAt: new Date(),
-        };
-
-        const result = await eventCollection.updateOne(
-            { _id: new ObjectId(eventId) },
-            { $set: updatedFields },
-        );
-
-        res.send(result);
-    } catch (err) {
-        res
-            .status(500)
-            .send({ message: "Failed to update event", error: err.message });
+        res.status(201).json(result);
+    } catch (error) {
+        console.error("Failed to create event:", error);
+        res.status(500).json({ message: "Failed to create event" });
     }
 });
 
-// ৩. ইভেন্ট ডিলিট করার জন্য
-app.delete("/events/:id", verifyToken, async (req, res) => {
+// ---------------------------------------------------------------
+// List events (public)
+// ?upcoming=true -> only events whose date has not passed
+// ?limit=6      -> used by the home page's recent events section
+// ---------------------------------------------------------------
+app.get("/events", async (req, res) => {
     try {
-        const eventId = req.params.id;
-        const { email } = req.query;
+        const parsedLimit = Number.parseInt(req.query.limit, 10);
+        const limit =
+            Number.isFinite(parsedLimit) && parsedLimit > 0
+                ? Math.min(parsedLimit, 100)
+                : 0;
+        const isUpcoming = req.query.upcoming === "true";
 
-        if (!ObjectId.isValid(eventId)) {
-            return res.status(400).send({ message: "Invalid event ID" });
+        const today = todayString();
+        const query = isUpcoming ? { eventDate: { $gte: today } } : {};
+        const sortOption = isUpcoming
+            ? { eventDate: 1 }
+            : { createdAt: -1 };
+
+        // Public list responses do not need the members' email addresses.
+        let cursor = eventCollection
+            .find(query, { projection: { members: 0 } })
+            .sort(sortOption);
+
+        if (limit > 0) {
+            cursor = cursor.limit(limit);
         }
 
-        const existingEvent = await eventCollection.findOne({
-            _id: new ObjectId(eventId),
-        });
-
-        if (!existingEvent) {
-            return res.status(404).send({ message: "Event not found" });
-        }
-
-        if (email && existingEvent.organizerEmail !== email) {
-            return res
-                .status(403)
-                .send({ message: "You are not authorized to delete this event" });
-        }
-
-        const result = await eventCollection.deleteOne({
-            _id: new ObjectId(eventId),
-        });
-
-        res.send(result);
-    } catch (err) {
-        res
-            .status(500)
-            .send({ message: "Failed to delete event", error: err.message });
+        const events = await cursor.toArray();
+        res.json(events);
+    } catch (error) {
+        console.error("Failed to fetch events:", error);
+        res.status(500).json({ message: "Failed to fetch events" });
     }
 });
 
-// ৪. কোনো ইভেন্টে জয়েন করার জন্য
-app.post("/events/:id/join", verifyToken, async (req, res) => {
+// ---------------------------------------------------------------
+// Get a single event (public)
+// ---------------------------------------------------------------
+app.get("/events/:id", async (req, res) => {
     try {
-        const { email } = req.body;
-        const eventId = req.params.id;
-
-        if (!email) {
-            return res.status(400).send({ message: "Email is required" });
-        }
-
-        if (!ObjectId.isValid(eventId)) {
-            return res.status(400).send({ message: "Invalid event ID" });
+        if (!ObjectId.isValid(req.params.id)) {
+            return res.status(400).json({ message: "Invalid event ID" });
         }
 
         const event = await eventCollection.findOne({
-            _id: new ObjectId(eventId),
+            _id: new ObjectId(req.params.id),
         });
 
         if (!event) {
-            return res.status(404).send({ message: "Event not found" });
+            return res.status(404).json({ message: "Event not found" });
         }
 
-        if (event.organizerEmail === email) {
-            return res
-                .status(400)
-                .send({ message: "You are the organizer of this event" });
+        res.json(event);
+    } catch (error) {
+        console.error("Failed to fetch event:", error);
+        res.status(500).json({ message: "Failed to fetch event" });
+    }
+});
+
+// ---------------------------------------------------------------
+// Events created by the logged-in user (private)
+// ---------------------------------------------------------------
+app.get("/my-events/:email", verifyToken, async (req, res) => {
+    try {
+        if (normalizeEmail(req.params.email) !== req.user.email) {
+            return res.status(403).json({
+                message: "You can only view your own events",
+            });
         }
 
-        if (event.members && event.members.includes(email)) {
-            return res
-                .status(400)
-                .send({ message: "You have already joined this event" });
+        const events = await eventCollection
+            .find({ organizerEmail: req.user.email })
+            .sort({ createdAt: -1 })
+            .toArray();
+
+        res.json(events);
+    } catch (error) {
+        console.error("Failed to fetch user events:", error);
+        res.status(500).json({ message: "Failed to fetch your events" });
+    }
+});
+
+// ---------------------------------------------------------------
+// Update an event (private, owner only)
+// ---------------------------------------------------------------
+app.put("/events/:id", verifyToken, async (req, res) => {
+    try {
+        if (!ObjectId.isValid(req.params.id)) {
+            return res.status(400).json({ message: "Invalid event ID" });
+        }
+
+        const existingEvent = await eventCollection.findOne({
+            _id: new ObjectId(req.params.id),
+        });
+
+        if (!existingEvent) {
+            return res.status(404).json({ message: "Event not found" });
+        }
+
+        if (normalizeEmail(existingEvent.organizerEmail) !== req.user.email) {
+            return res.status(403).json({
+                message: "You are not authorized to update this event",
+            });
+        }
+
+        const body = req.body || {};
+        const updatedFields = {};
+
+        if (body.title !== undefined) {
+            const title = cleanString(body.title);
+            if (!title) {
+                return res.status(400).json({ message: "Title cannot be empty." });
+            }
+            updatedFields.title = title;
+        }
+
+        if (body.eventType !== undefined) {
+            const eventType = cleanString(body.eventType);
+            if (!EVENT_TYPES.has(eventType)) {
+                return res.status(400).json({
+                    message: `Event type must be one of: ${[...EVENT_TYPES].join(", ")}.`,
+                });
+            }
+            updatedFields.eventType = eventType;
+        }
+
+        if (body.eventDate !== undefined) {
+            const eventDate = cleanString(body.eventDate);
+            if (!isFutureDate(eventDate)) {
+                return res.status(400).json({
+                    message:
+                        "Event date must be a valid future date (tomorrow or later).",
+                });
+            }
+            updatedFields.eventDate = eventDate;
+        }
+
+        if (body.location !== undefined) {
+            const location = cleanString(body.location);
+            if (!location) {
+                return res.status(400).json({
+                    message: "Location cannot be empty.",
+                });
+            }
+            updatedFields.location = location;
+        }
+
+        if (body.thumbnailUrl !== undefined) {
+            const thumbnailUrl = cleanString(body.thumbnailUrl);
+            if (!isValidHttpUrl(thumbnailUrl)) {
+                return res.status(400).json({
+                    message: "Thumbnail URL must be a valid http(s) URL.",
+                });
+            }
+            updatedFields.thumbnailUrl = thumbnailUrl;
+        }
+
+        if (body.description !== undefined) {
+            const description = cleanString(body.description);
+            if (!description) {
+                return res.status(400).json({
+                    message: "Description cannot be empty.",
+                });
+            }
+            updatedFields.description = description;
+        }
+
+        if (Object.keys(updatedFields).length === 0) {
+            return res.status(400).json({
+                message: "No valid fields were provided for update.",
+            });
+        }
+
+        updatedFields.updatedAt = new Date();
+
+        const result = await eventCollection.updateOne(
+            { _id: new ObjectId(req.params.id) },
+            { $set: updatedFields },
+        );
+
+        res.json(result);
+    } catch (error) {
+        console.error("Failed to update event:", error);
+        res.status(500).json({ message: "Failed to update event" });
+    }
+});
+
+// ---------------------------------------------------------------
+// Delete an event (private, owner only)
+// ---------------------------------------------------------------
+app.delete("/events/:id", verifyToken, async (req, res) => {
+    try {
+        if (!ObjectId.isValid(req.params.id)) {
+            return res.status(400).json({ message: "Invalid event ID" });
+        }
+
+        const existingEvent = await eventCollection.findOne({
+            _id: new ObjectId(req.params.id),
+        });
+
+        if (!existingEvent) {
+            return res.status(404).json({ message: "Event not found" });
+        }
+
+        if (normalizeEmail(existingEvent.organizerEmail) !== req.user.email) {
+            return res.status(403).json({
+                message: "You are not authorized to delete this event",
+            });
+        }
+
+        const result = await eventCollection.deleteOne({
+            _id: new ObjectId(req.params.id),
+        });
+
+        res.json(result);
+    } catch (error) {
+        console.error("Failed to delete event:", error);
+        res.status(500).json({ message: "Failed to delete event" });
+    }
+});
+
+// ---------------------------------------------------------------
+// Join an event (private)
+// ---------------------------------------------------------------
+app.post("/events/:id/join", verifyToken, async (req, res) => {
+    try {
+        if (!ObjectId.isValid(req.params.id)) {
+            return res.status(400).json({ message: "Invalid event ID" });
+        }
+
+        const event = await eventCollection.findOne({
+            _id: new ObjectId(req.params.id),
+        });
+
+        if (!event) {
+            return res.status(404).json({ message: "Event not found" });
+        }
+
+        if (!isValidDateString(event.eventDate) || event.eventDate < todayString()) {
+            return res.status(400).json({
+                message: "This event has already passed",
+            });
+        }
+
+        if (normalizeEmail(event.organizerEmail) === req.user.email) {
+            return res.status(400).json({
+                message: "You are the organizer of this event",
+            });
+        }
+
+        const alreadyJoined = (event.members || []).some(
+            (member) => normalizeEmail(member) === req.user.email,
+        );
+
+        if (alreadyJoined) {
+            return res.status(400).json({
+                message: "You have already joined this event",
+            });
         }
 
         const result = await eventCollection.updateOne(
-            { _id: new ObjectId(eventId) },
-            { $addToSet: { members: email } },
+            { _id: new ObjectId(req.params.id) },
+            { $addToSet: { members: req.user.email } },
         );
 
-        res.send({ success: true, message: "Joined event successfully", result });
-    } catch (err) {
-        res
-            .status(500)
-            .send({ message: "Failed to join event", error: err.message });
+        res.json({
+            success: true,
+            message: "Joined event successfully",
+            result,
+        });
+    } catch (error) {
+        console.error("Failed to join event:", error);
+        res.status(500).json({ message: "Failed to join event" });
     }
 });
 
-// ৫. ইউজার যেসব ইভেন্টে জয়েন করেছে সেগুলো দেখার জন্য
+// ---------------------------------------------------------------
+// Events joined by the logged-in user (private)
+// ---------------------------------------------------------------
 app.get("/joined-events/:email", verifyToken, async (req, res) => {
     try {
+        if (normalizeEmail(req.params.email) !== req.user.email) {
+            return res.status(403).json({
+                message: "You can only view your own joined events",
+            });
+        }
+
         const events = await eventCollection
-            .find({ members: req.params.email })
+            .find({ members: req.user.email })
             .sort({ eventDate: 1 })
             .toArray();
-        res.send(events);
-    } catch (err) {
-        res
-            .status(500)
-            .send({ message: "Failed to fetch joined events", error: err.message });
+
+        res.json(events);
+    } catch (error) {
+        console.error("Failed to fetch joined events:", error);
+        res.status(500).json({ message: "Failed to fetch joined events" });
     }
 });
 
-// ---------------- Vercel এর জন্য এক্সপোর্ট ----------------
-// লোকাল মেশিনে চালানোর জন্য app.listen, তবে Vercel-এ এটি স্কিপ হবে
-if (process.env.NODE_ENV !== "production") {
+// JSON 404 for unknown routes.
+app.use((req, res) => {
+    res.status(404).json({ message: "Route not found" });
+});
+
+// JSON error handler, including malformed request bodies.
+app.use((error, req, res, next) => {
+    if (error.type === "entity.parse.failed") {
+        return res.status(400).json({ message: "Invalid JSON body" });
+    }
+
+    console.error("Unhandled error:", error);
+    res.status(500).json({ message: "Internal server error" });
+});
+
+// Vercel handles the exported app itself. Render and local development
+// need an actual listening HTTP server, so only skip listen on Vercel.
+if (!process.env.VERCEL) {
     app.listen(port, () => {
-        console.log(`amar server chole ${port}`);
+        console.log(`Server listening on port ${port}`);
     });
 }
 
-// Vercel-কে সার্ভার রিকোয়েস্ট হ্যান্ডেল করার জন্য app এক্সপোর্ট করা আবশ্যক
 export default app;
